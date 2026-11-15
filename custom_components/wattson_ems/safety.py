@@ -277,6 +277,9 @@ class Safety:
         elk na CMD_ACK_S zonder bewijs: 1) commando opnieuw sturen (adapter
         reassert), 2) accu-integratie herladen, 3) veilig stoppen + logboek +
         persistente melding, daarna CMD_ACK_BACKOFF_S niet opnieuw escaleren.
+
+        Zonder nieuwe melding telt de laatste waarde zolang het apparaat leeft
+        (15-11-2026, zie hieronder); op de SoC-rand wordt niet geverifieerd.
         """
         c = self.c
         if not c.control_enabled or getattr(c, "_decision_pending", False):
@@ -301,9 +304,31 @@ class Safety:
             self.ack_error = None
         ent_chg, ent_dis = c.bat_flow_entities()
         ent = ent_chg if action == "laden" else ent_dis
+        soc = c.soc_pct()
+        if soc is not None and (
+                (action == "laden" and soc >= c._effective_max_soc_pct() - SOC_EDGE_PCT)
+                or (action != "laden" and soc <= c._min_soc_pct + SOC_EDGE_PCT)):
+            # op de SoC-rand levert die richting fysiek niets: geen weigering
+            # van het apparaat maar de BMS; de plan-tick zet het advies om
+            self._ack_reset()
+            return
         flow = c.t.live_power_w(ent, CMD_ACK_S)
+        bron = ""
         if flow is None:
-            return  # geen vers bewijs: domein van de stale-guard
+            # Geen nieuwe melding. Write-on-change-telemetrie (Zendure) meldt
+            # alleen bij een andere waarde, dus bij een LEVEND apparaat is de
+            # laatste waarde de waarheid: 0 W dat 0 W blijft = niet uitgevoerd.
+            # 15-11-2026 10:30-14:15: 'laden 500 W' kwam nooit aan (HACS-update
+            # wiste de IP-override), invoervermogen bleef 0, rssi bleef komen.
+            # Deze guard zei 'domein van de stale-guard', de stale-guard zag
+            # rssi en zei 'levend' -> niemand meldde iets. Leeft het apparaat
+            # niet, dan blijft het wél aan de stale-guard (zelfde venster).
+            if c.t.device_alive(c.ent_soc, GEENDATA_STOP_S) is not True:
+                return
+            flow = c.t.power_w(ent)
+            if flow is None:
+                return
+            bron = ", geen nieuwe melding"
         if flow >= 50.0:
             if self._ack_stage:
                 self._ack_reset()
@@ -314,7 +339,7 @@ class Safety:
             return
         self._ack_stage += 1
         self._ack_stage_at = now
-        omschrijving = f"{action} {setpoint:.0f} W gecommandeerd, accu levert {flow:.0f} W"
+        omschrijving = f"{getattr(action, 'value', action)} {setpoint:.0f} W gecommandeerd, accu levert {flow:.0f} W{bron}"
         if self._ack_stage == 1:
             _LOGGER.warning("Wattson commando-verificatie: %s — opnieuw sturen", omschrijving)
             c.hass.bus.async_fire("logbook_entry", {
@@ -350,8 +375,9 @@ class Safety:
                 "notification_id": "wattson_commando",
                 "title": "Wattson: accu reageert niet",
                 "message": (f"{omschrijving}. Opnieuw sturen en herladen hielpen niet; accu veilig gestopt. "
-                            "Check de Zendure-verbinding (zenSDK op het lokale IP) en of HA's HTTP-stack hangt "
-                            "(zie automation 'P1 - Auto-heal')."),
+                            "Check de Zendure-verbinding (zenSDK op het lokale IP), of de IP-override in "
+                            "custom_components/zendure_ha/device.py er na een HACS-update nog in zit "
+                            "(/config/zendure_ip.json), en of HA's HTTP-stack hangt (automation 'P1 - Auto-heal')."),
             }, blocking=False)
         except Exception:  # noqa: BLE001
             _LOGGER.exception("Wattson commando-verificatie: melding faalde")

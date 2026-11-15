@@ -388,6 +388,73 @@ class CommandVerification(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(c.safety._ack_stage, 0)
         self.assertIsNone(c.safety.ack_error)
 
+    def silent(self, c, s):
+        """Klok vooruit zonder nieuwe melding van het laadvermogen."""
+        H.CLOCK.t += s
+
+    async def test_silent_alive_device_escalates(self):
+        """15-11-2026: 'laden 500 W' 10:30-14:15 nooit aangekomen (IP-override
+        weg na HACS-update). Invoervermogen bleef 0 zonder nieuwe melding, rssi
+        kwam wel: command_guard verwees naar de stale-guard, die zag 'levend'."""
+        c = self.coordinator()
+        await self.charging(c)
+        H.set_state(c, "sensor.bat_chg", 0)
+        c.t.device_alive = lambda entity, max_age_s: True
+        self.silent(c, 60)
+        await c.safety.command_guard()
+        self.assertEqual(c.safety._ack_stage, 0)
+        self.silent(c, 150)
+        await c.safety.command_guard()
+        self.assertEqual(c.safety._ack_stage, 1)
+        self.silent(c, 200)
+        await c.safety.command_guard()
+        self.assertEqual(c.safety._ack_stage, 2)
+        self.silent(c, 200)
+        await c.safety.command_guard()
+        self.assertEqual(c.adapter_impl.calls[-1][0], "noodstop")
+        self.assertIn("geen nieuwe melding", c.last_error)
+        notes = [d for dom, _, d in c.hass.calls if dom == "persistent_notification"]
+        self.assertTrue(notes and "zendure_ip.json" in notes[0]["message"])
+
+    async def test_silent_device_that_is_executing_is_left_alone(self):
+        """Constant laadvermogen zonder nieuwe melding is uitgevoerd."""
+        c = self.coordinator()
+        await self.charging(c)
+        H.set_state(c, "sensor.bat_chg", c._last_charge_w)
+        c.t.device_alive = lambda entity, max_age_s: True
+        calls = list(c.adapter_impl.calls)
+        for _ in range(4):
+            self.silent(c, 200)
+            await c.safety.command_guard()
+        self.assertEqual(c.adapter_impl.calls, calls)
+        self.assertEqual(c.safety._ack_stage, 0)
+
+    async def test_silent_dead_device_stays_with_stale_guard(self):
+        for alive in (False, None):
+            with self.subTest(alive=alive):
+                c = self.coordinator()
+                await self.charging(c)
+                H.set_state(c, "sensor.bat_chg", 0)
+                c.t.device_alive = lambda entity, max_age_s, a=alive: a
+                calls = list(c.adapter_impl.calls)
+                for _ in range(4):
+                    self.silent(c, 200)
+                    await c.safety.command_guard()
+                self.assertEqual(c.adapter_impl.calls, calls)
+                self.assertEqual(c.safety._ack_stage, 0)
+
+    async def test_no_escalation_on_soc_edge(self):
+        c = self.coordinator()
+        await self.charging(c)
+        H.set_state(c, c.ent_soc, c._effective_max_soc_pct())
+        c.t.device_alive = lambda entity, max_age_s: True
+        calls = list(c.adapter_impl.calls)
+        for _ in range(4):
+            self.advance(c, 200, bat_chg_w=0)
+            await c.safety.command_guard()
+        self.assertEqual(c.adapter_impl.calls, calls)
+        self.assertEqual(c.safety._ack_stage, 0)
+
     async def test_small_or_idle_setpoint_is_ignored(self):
         c = self.coordinator()
         c._last_action = "rust"
