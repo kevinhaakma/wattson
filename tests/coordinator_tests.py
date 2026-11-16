@@ -338,7 +338,10 @@ def test_wissel_demping():
 def test_demping_piek_override():
     """Een grote spread gaat direct door de demping heen."""
     c = make_coordinator()
-    basis(c, soc_pct=20.0)
+    # op de vloer: bij vlakke prijzen kan en hoeft er niets. Op 20 % dekt de
+    # (sinds 16-11 exact rekenende) DP de huislast nu liever dan 7 u standby
+    # te betalen op lading die maar de terugkoopwaarde waard is.
+    basis(c, soc_pct=10.0)
     set_prices(c, 0.30, [0.30] * 6)
     run(c._tick(None))
     ok_rust = c.advies == "rust"
@@ -397,8 +400,92 @@ def test_demping_stale_stand():
     c.advies = "ontladen"
     c.setpoint_w = -700.0
     run(c._tick(None))
-    return {"stale ontlaadstand wisselt direct naar rust":
-            c.advies == "rust" and c._switch_debt == 0.0}
+    ok_bodem = c.advies == "rust" and c._switch_debt == 0.0
+
+    # 07-11 regressie: verkopen op 10,5 % (binnen SOC_EDGE_PCT = 1,0 % van de
+    # 10 %-vloer) bij kwartierprijzen mag niet blijven hangen op voordeel=0
+    now = _dt.utcnow()
+    base = now.replace(minute=now.minute // 15 * 15, second=0, microsecond=0)
+    c2 = make_coordinator()
+    basis(c2, soc_pct=10.5)
+    c2.sell_enabled = True
+    c2.advies = "verkopen"
+    c2.setpoint_w = -700.0
+    fc_q = [
+        {"start_date": (base + timedelta(minutes=15 * i)).isoformat(),
+         "price_tax_included": {"amount": int(p * 1e7)}}
+        for i, p in enumerate([0.42, 0.42, 0.43, 0.44, 0.48, 0.50, 0.52, 0.52])
+    ]
+    set_state(c2, c2.ent_price, 0.42, {"forecast": fc_q, "unit_of_measurement": "EUR/kWh"})
+    run(c2._tick(None))
+    ok_vloerrand = c2.advies == "rust" and c2._switch_debt == 0.0
+
+    # 07-11 regressie: kwartier-dal (09:45..13:30 rond €0,397-0,404) vóór een
+    # avondpiek mag niet elk kwartier 15 min vooruitgeschoven worden
+    c3 = make_coordinator()
+    c3.params.alpha = 0.02
+    c3.params.beta = 0.04
+    c3.params.deg_cost = 0.02
+    basis(c3, soc_pct=10.5)
+    q_prices = (
+        [0.397, 0.401, 0.402, 0.403, 0.404, 0.405, 0.406, 0.409]
+        + [0.45] * 4
+        + [0.56] * 8
+    )
+    # 16-11: piek €0,522 -> €0,56. Bij €0,522 was de marge na rendement 0,935,
+    # slijtage en prognose-onzekerheid ~0,1 ct; dat de oude DP toen laadde kwam
+    # door afronding op het SoC-raster (oude DP met fijn raster laadde ook niet).
+    # Waar deze test om gaat blijft: een winstgevend dal niet uitstellen.
+    fc_valley = [
+        {"start_date": (base + timedelta(minutes=15 * i)).isoformat(),
+         "price_tax_included": {"amount": int(p * 1e7)}}
+        for i, p in enumerate(q_prices)
+    ]
+    set_state(c3, c3.ent_price, 0.397, {"forecast": fc_valley, "unit_of_measurement": "EUR/kWh"})
+    run(c3._tick(None))
+    ok_kwartier_dal = c3.advies == "laden" and c3.setpoint_w > 0
+
+    # 08-11 regressie: op 10,5 % SoC bij dure kwartierprijs (€0,52) mag de DP
+    # geen -110 W ontladen meer adviseren op de 0,5 %-BMS-marge
+    c4 = make_coordinator()
+    basis(c4, soc_pct=10.5, p1_w=1500.0)
+    fc_peak = [
+        {"start_date": (base + timedelta(minutes=15 * i)).isoformat(),
+         "price_tax_included": {"amount": int(p * 1e7)}}
+        for i, p in enumerate([0.52, 0.51, 0.50, 0.48, 0.38, 0.38, 0.38, 0.38])
+    ]
+    set_state(c4, c4.ent_price, 0.52, {"forecast": fc_peak, "unit_of_measurement": "EUR/kWh"})
+    run(c4._tick(None))
+    ok_geen_micro_ontladen = c4.advies == "rust" and c4.setpoint_w == 0.0
+
+    # 08-11 regressie: wissel vanuit 'laden' naar 'rust' evalueert at_ceil_edge
+    # via _effective_max_soc_pct() zonder AttributeError (en laat los op plafond)
+    c5 = make_coordinator()
+    basis(c5, soc_pct=89.5)
+    c5.advies = "laden"
+    c5.setpoint_w = 1500.0
+    set_state(c5, c5.ent_price, 0.42, {"forecast": fc_q, "unit_of_measurement": "EUR/kWh"})
+    run(c5._tick(None))
+    ok_plafond_laden_vrij = c5.plan_error is None and c5.advies == "rust"
+
+    # 08-11 regressie: levende accutelemetrie (1999 W gemeten bij 2000 W laden)
+    # telt als volgend, ook als P1-ack unconfirmed >= 2 heeft opgebouwd
+    c6 = make_coordinator(caps=CAPS_FIXED)
+    c6.control_enabled = True
+    c6._last_charge_w = 2000.0
+    c6.charge_ctl.loop.unconfirmed = 2
+    c6.charge_ctl.loop.cmd_t = CLOCK.t - 120
+    set_state(c6, "sensor.bat_chg", 1999.0)
+    ok_live_chg_volgt = c6.charge_ctl._device_following() and c6.charge_ctl.loop.unconfirmed == 0
+
+    return {
+        "stale ontlaadstand wisselt direct naar rust": ok_bodem,
+        "verkopen op vloerrand (10.5%) bij kwartierprijzen wisselt direct naar rust": ok_vloerrand,
+        "kwartier-dal vóór avondpiek start direct met laden zonder uitstel": ok_kwartier_dal,
+        "geen -110 W ontladen op 10.5% SoC bij kwartierprijzen": ok_geen_micro_ontladen,
+        "laden op plafondrand (89.5%) laat direct los zonder AttributeError": ok_plafond_laden_vrij,
+        "levende laadmeting (1999 W op 2000 W) voorkomt valse niet-volgen schop": ok_live_chg_volgt,
+    }
 
 
 def test_ev_house_share():
@@ -958,6 +1045,7 @@ def test_pv_nowcast():
     klein = pv.curve(hours, dts)
     set_state(c, "sensor.pv_now", 50.0)
     klein_ref = pv.curve(hours, dts)
+
     return {
         "nowcast: huidig slot = meting": nat[hours[0]] == 30.0,
         "nowcast: +1 u geschaald met gedempte verhouding": abs(k1 - verwacht1) < 1e-6,

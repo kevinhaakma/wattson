@@ -66,10 +66,11 @@ class Params:
         # Onzekerheids-discount ("bij twijfel wint het huis nú"): risk_steps
         # is de op eigen data getrainde per-uur-toename van de cumulatieve
         # prognosefout (genormaliseerd, zie training/fit_risk.py); risk_k de
-        # sterkte. De DP vermenigvuldigt toekomstwaarde per stap met
-        # (1 - risk_k * stap): een zeker voordeel nu verslaat daardoor een
-        # even groot maar onzeker voordeel later, terwijl grote spreads
-        # (avondpiek) de kleine haircut moeiteloos overleven.
+        # sterkte. De DP weegt per stap de prognose met F_t (cumulatief
+        # product van 1 - risk_k * stap) tegen een prognoseloze stap zonder
+        # last en PV: een zeker voordeel nu verslaat een even groot maar
+        # onzeker voordeel later, bekende prijzen tellen volledig mee, en
+        # grote spreads (avondpiek) overleven de kleine haircut moeiteloos.
         self.risk_k = 0.0
         self.risk_steps = ()
         self.soc_step_kwh = 0.08
@@ -266,23 +267,46 @@ def plan_with_values(steps, soc0_kwh, params, terminal_value=0.0):
         i = int(round((soc - params.soc_min_kwh) / params.soc_step_kwh))
         return max(0, min(n_soc - 1, i))
 
-    # onzekerheids-fade per stap: de waarde van alles vanaf de volgende stap
-    # telt licht af met de getrainde prognose-onzekerheid. Compounding door de
-    # recursie benadert de cumulatieve foutcurve. risk_steps is per UUR
-    # vooruit getraind: index op afgeronde-omhoog uren, en een stap van dt_h
-    # krijgt factor^dt_h zodat vier kwartieren samen één uur-fade geven.
+    def value_at(V, soc):
+        """Lineair tussen de rasterpunten. Afronden op het dichtstbijzijnde
+        punt schonk of stal tot een half rastervak lading per stap; met
+        0,02 kWh leek 16-11-2026 een verliesgevende cyclus (laden €0,42,
+        verkopen €0,52 op de vloer, kas -€0,006) winstgevend."""
+        x = (soc - params.soc_min_kwh) / params.soc_step_kwh
+        if x <= 0.0:
+            return V[0]
+        if x >= n_soc - 1:
+            return V[n_soc - 1]
+        i = int(x)
+        return V[i] + (V[i + 1] - V[i]) * (x - i)
+
+    # Onzekerheid geldt alleen voor wat VOORSPELD is (huislast en PV), niet
+    # voor de bekende uurprijzen. Elke stap rekent met een mix van twee
+    # werelden: de prognose (gewicht F_t) en een prognoseloze stap zonder last
+    # en PV (gewicht 1 - F_t). In die tweede wereld kost laden gewoon de
+    # bekende importprijs, levert ontladen niets op tenzij er verkocht mag
+    # worden, en is er geen gratis zonne-overschot. Een zeker voordeel nu
+    # verslaat zo een onzeker voordeel later, maar een latere aankoop tegen een
+    # bekende prijs wordt niet goedkoper gerekend.
+    # 16-11-2026: de oude fade vermenigvuldigde de hele toekomstwaarde, dus ook
+    # bekende aankoopkosten. Bij bijna gelijke prijzen schoof laden daardoor
+    # naar een later, duurder uur (17 juli 13:00 -> 14:00 bij eta 0,935).
+    # F_t = cumulatief product van de per-uur-factoren uit risk_steps (getraind
+    # op de cumulatieve prognosefout); een stap van dt_h krijgt factor^dt_h.
     rk = params.risk_k
     rs = params.risk_steps
-    starts = []
-    t_h = 0.0
-    for s in steps:
-        starts.append(t_h)
-        t_h += s.dt_h
     def fade(lead_h, dt_h):
         if rk <= 0.0 or not rs:
             return 1.0
         s = rs[min(int(lead_h + 1.0 - 1e-9), len(rs) - 1)]
         return max(1.0 - rk * s, 0.5) ** dt_h
+    conf = []
+    t_h = 0.0
+    F = 1.0
+    for s in steps:
+        conf.append(F)
+        t_h += s.dt_h
+        F *= fade(t_h, s.dt_h)
 
     # V[i] = minimale kosten vanaf dit punt bij SoC grid_soc[i]
     V = [-(s - params.soc_min_kwh) * terminal_value for s in grid_soc]
@@ -290,14 +314,24 @@ def plan_with_values(steps, soc0_kwh, params, terminal_value=0.0):
     lam_rows = []  # per stap: λ per SoC-gridvak (−ΔV/Δsoc)
     for t_abs in range(len(steps) - 1, -1, -1):
         step = steps[t_abs]
-        f = fade(starts[t_abs] + step.dt_h, step.dt_h)
+        F = conf[t_abs]
+        bare = None
+        if F < 1.0:
+            # prognoseloze tegenhanger: zelfde prijzen, geen last of PV
+            bare = Step(step.price_imp, step.price_exp, 0.0, 0.0,
+                        ev_charging=step.ev_charging, sell_ok=step.sell_ok,
+                        dt_h=step.dt_h)
         Vn = [0.0] * n_soc
         bn = [0.0] * n_soc
         for i, soc in enumerate(grid_soc):
             bc, ba = None, 0.0
             for a in actions:
                 c, soc2, act, _ = hour_result(step, a, soc, params)
-                tot = c + V[snap(soc2)] * f
+                if bare is not None:
+                    # SoC volgt het plan; alleen de waarde ervan is onzeker
+                    cb, _, _, _ = hour_result(bare, a, soc, params)
+                    c = F * c + (1.0 - F) * cb
+                tot = c + value_at(V, soc2)
                 if bc is None or tot < bc - 1e-9:
                     bc, ba = tot, a
             Vn[i], bn[i] = bc, ba

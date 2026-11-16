@@ -116,6 +116,34 @@ def main():
     check("met zekerheidspremie wint zekere dekking nu",
           sp[0] < -900.0 and sp[1] == 0.0)
 
+    # --- 16-11: onzekerheid alleen op prognose, niet op bekende prijzen ---
+    # Laden kan nu of over een uur (iets duurder) voor een dure huisvraag
+    # later. De oude fade verdisconteerde ook de latere aankoopprijs en schoof
+    # het laden daardoor naar het duurdere uur.
+    defer = P.Params(capacity_kwh=2.0, soc_min_kwh=0.0, soc_max_kwh=2.0,
+                     p_charge_max_w=1000.0, p_discharge_max_w=1000.0,
+                     eta_nom=1.0, p_fix_w=0.0, deg_cost=0.0, soc_step_kwh=0.05,
+                     charge_levels=(0.0, 1000.0), discharge_levels=(0.0, 1000.0),
+                     risk_k=1.0, risk_steps=(0.0,) + (0.05,) * 24)
+    steps_defer = [pstep(0.2500, sell=False), pstep(0.2503, sell=False),
+                   pstep(0.40, load_w=1000.0, sell=False)]
+    sp, _ = P.plan(steps_defer, 0.0, defer)
+    check("bekende latere aankoopprijs wordt niet verdisconteerd (laadt nu)",
+          sp[0] > 900.0 and sp[1] == 0.0)
+
+    # --- 16-11: geen lading uit het niets door afronden op het SoC-raster ---
+    # Op de vloer bij €0,42 laden om bij €0,52 te verkopen is kasverlies
+    # (rendement 0,935, slijtage 0,03); met afronden leek het winst.
+    grid = P.Params(eta_nom=0.935, deg_cost=0.03, soc_step_kwh=0.02,
+                    soc_min_kwh=0.576, soc_max_kwh=5.76, capacity_kwh=5.76,
+                    p_charge_max_w=2000.0, p_discharge_max_w=1400.0,
+                    discharge_levels=(0.0, 350.0, 700.0, 1050.0, 1400.0))
+    q_prices = [0.42, 0.42, 0.43, 0.44, 0.48, 0.50, 0.52, 0.52]
+    q_steps = [P.Step(x, x, 350.0, 0.0, sell_ok=True, dt_h=0.25) for x in q_prices]
+    sp, _ = P.plan(q_steps, 0.605, grid, terminal_value=0.3672)
+    check("geen verliesgevende cyclus door afronding op het SoC-raster",
+          max(sp) <= 0.0)
+
     # --- beslisdrempels ---
     pf = P.Params(eta_nom=0.955, p_fix_w=0.0, deg_cost=0.03)
     floor = P.discharge_price_floor(0.20, pf)
@@ -150,7 +178,7 @@ def main():
     check("een kwartier 2 kW kost 0,5 kWh / rendement uit de accu",
           abs((0.30 * 5.76 - soc_na) - 0.5 / bat["eta_nom"]) < 1e-9)
 
-    print("\n23/23 PASS")
+    print("\n25/25 PASS")
 
 
 if __name__ == "__main__":
