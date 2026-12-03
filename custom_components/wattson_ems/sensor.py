@@ -1,10 +1,13 @@
 """Sensoren: Wattson-advies (+plan), verwachte besparing en gerealiseerde waarde."""
 from __future__ import annotations
 
+from datetime import timedelta
+
 from homeassistant.components.sensor import SensorEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN
 from .entity import wattson_device_info
@@ -116,7 +119,10 @@ class WattsonGerealiseerdSensor(SensorEntity):
     def extra_state_attributes(self):
         r = self.coordinator.realized
         dagen = r.get("dagen", [])
-        week = [d for d in dagen[:7]]
+        # 3.5.16: "deze week" = maandag t/m nu, inclusief vandaag (was: laatste 7 geboekte dagen zonder vandaag)
+        vandaag = dt_util.now().date()
+        maandag = (vandaag - timedelta(days=vandaag.weekday())).isoformat()
+        week = [d for d in dagen if d.get("datum", "") >= maandag]
         return {
             "vandaag_kosten": round(r["kosten"], 2),
             "vandaag_opbrengst": round(r["opbrengst"], 2),
@@ -124,7 +130,7 @@ class WattsonGerealiseerdSensor(SensorEntity):
             "vandaag_laad_kwh": round(r["laad_kwh"], 2),
             "vandaag_ontlaad_kwh": round(r["ontlaad_kwh"], 2),
             "gisteren": dagen[0] if dagen else None,
-            "week_netto": round(sum(d["netto"] for d in week), 2) if week else None,
+            "week_netto": round(sum(d["netto"] for d in week) + self.native_value, 2),
             "dagen": dagen,
             "verwacht_vandaag": self.coordinator.expected_saving,
         }

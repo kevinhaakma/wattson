@@ -265,7 +265,8 @@ class WattsonCoordinator:
         self._realized_store: Store = Store(hass, 1, f"{DOMAIN}.realized")
         self.realized: dict = {"datum": None, "kosten": 0.0, "opbrengst": 0.0,
                                "laad_kwh": 0.0, "ontlaad_kwh": 0.0,
-                               "soc_start_kwh": None, "dagen": []}
+                               "soc_start_kwh": None, "dagen": [],
+                               "voorraad_prijs": None}
         self.realized_sensor = None
         self.ent_calibration = o(CONF_ENT_CALIBRATION) or ""
         self.pv = PvCurve(self.t, self.ent_pv_now, self.ent_pv_remain,
@@ -474,6 +475,10 @@ class WattsonCoordinator:
         """Unload/reload: listeners weg, retry cancelen en de accu naar rust —
         anders blijft de laatste actieve stand ongecontroleerd doorlopen."""
         was_enabled = self.control_enabled
+        try:   # 3.5.16: boekhouding direct wegschrijven bij stoppen/herladen
+            await self._realized_store.async_save(dict(self.realized))
+        except Exception:  # noqa: BLE001 - opslaan mag het stoppen nooit blokkeren
+            pass
         self._stopped = True
         self.control_enabled = False
         self.assist_active = None
@@ -1341,11 +1346,25 @@ class WattsonCoordinator:
         start, now = r.get("soc_start_kwh"), self._soc_kwh_now()
         if start is None or now is None:
             return 0.0
+        return (now - start) * self._stock_price() * self.params.eta_nom
+
+    def _stock_price(self) -> float:
+        """Inkoopprijs (EUR/kWh) van de stroom die nu in de accu zit (3.5.16).
+
+        Voorheen: de laadprijs van vandaag, en op een dag zonder laden de prijs
+        van het moment. Daardoor ging dezelfde kWh er tegen een andere prijs uit
+        dan hij erin kwam (18/19 nov: +0,95 en -1,39). Nu een lopend gewogen
+        gemiddelde over de dagen heen, bijgewerkt bij elke geladen kWh."""
+        r = self.realized
+        p = r.get("voorraad_prijs")
+        if p is not None:
+            return p
         if r["laad_kwh"] > 0.1:
-            p_ref = r["kosten"] / r["laad_kwh"]
-        else:
-            p_ref = self.t.current_price() or 0.0
-        return (now - start) * p_ref * self.params.eta_nom
+            return r["kosten"] / r["laad_kwh"]
+        for d in r.get("dagen", []):
+            if d.get("laad_kwh", 0) > 0.1:
+                return d["kosten"] / d["laad_kwh"]
+        return self.t.current_price() or 0.0
 
     async def _realized_tick(self, _now) -> None:
         """Boekhouding: integreer gemeten accuvermogen x actuele prijs.
@@ -1375,12 +1394,16 @@ class WattsonCoordinator:
             # eerste tick na de update: nulpunt vanaf nu (geen terugwerkende kracht)
             r["soc_start_kwh"] = self._soc_kwh_now()
         prijs = self.t.current_price()
+        chg = dis = 0.0
         if prijs is not None:
             ent_chg, ent_dis = self.bat_flow_entities()
             chg = self.t.fresh_power_w(ent_chg) or 0.0
             dis = self.t.fresh_power_w(ent_dis) or 0.0
             if chg > 0.0:
                 kwh = chg / 60000.0
+                # voorraadprijs: gewogen gemiddelde van wat er al in zat en wat erbij komt
+                stock = max(self._soc_kwh_now() or 0.0, 0.0)
+                r["voorraad_prijs"] = (self._stock_price() * stock + prijs * kwh) / (stock + kwh)
                 r["laad_kwh"] += kwh
                 r["kosten"] += kwh * prijs
             if dis > 0.0:
@@ -1393,7 +1416,10 @@ class WattsonCoordinator:
         # 20:14 tot de herstart van 10-11 09:42 stil). Nu eens per
         # REALIZED_SAVE_S, direct.
         now_m = time.monotonic()
-        if now_m - self._realized_saved_mono >= REALIZED_SAVE_S:
+        # 3.5.16: terwijl de accu laadt of ontlaadt elke minuut wegschrijven; een herstart
+        # gooide anders tot 5 minuten boekhouding weg (02-12: 0,20 kWh ontladen kwijt)
+        actief = prijs is not None and (chg > 0.0 or dis > 0.0)
+        if now_m - self._realized_saved_mono >= (55 if actief else REALIZED_SAVE_S):
             self._realized_saved_mono = now_m
             self._realized_store.async_delay_save(lambda: dict(self.realized), 1)
         if self.realized_sensor is not None:
