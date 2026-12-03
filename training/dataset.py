@@ -19,7 +19,7 @@ S_IMP = "sensor.p1_meter_energy_import"
 S_EXP = "sensor.p1_meter_energy_export"
 S_PV = "sensor.growatt_total_energy_production"
 S_KEBA = "sensor.keba_p20_charging_power"
-S_EV_AUTO = "sensor.ev_auto_charger_power"
+S_EV_AUTO = os.environ.get("WATTSON_EV_SENSOR", "sensor.ev_auto_charger_power")
 S_PVFC = "sensor.power_production_now"
 
 

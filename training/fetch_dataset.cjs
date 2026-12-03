@@ -13,13 +13,13 @@ const IDS = [
   'sensor.p1_meter_energy_export',               // kWh teller (change)
   'sensor.growatt_total_energy_production',      // kWh teller (change) — echte PV
   'sensor.keba_p20_charging_power',              // kW mean — Tesla thuis
-  'sensor.ev_auto_charger_power',                  // kW mean — Tesla overal (fallback pre-Keba)
+  process.env.WATTSON_EV_SENSOR || 'sensor.ev_auto_charger_power', // kW mean — voertuigtelemetrie (fallback pre-Keba)
   'sensor.power_production_now',                 // W mean — Forecast.Solar voorspelling
   'sensor.solarflow_2400_ac_electric_level',     // % SoC (sanity/vergelijk live)
 ];
 const START = '2026-03-01T00:00:00Z';
 
-const ws = new WebSocket('ws://homeassistant.local:8123/api/websocket');
+const ws = new WebSocket((process.env.HA_URL || 'ws://homeassistant.local:8123') + '/api/websocket');
 ws.on('open', () => console.log('ws open'));
 ws.on('error', (e) => { console.error('ws error', e.message); process.exit(1); });
 ws.on('close', (c) => console.log('ws close', c));

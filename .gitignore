@@ -4,3 +4,5 @@ __pycache__/
 __pycache__/
 .ruff_cache/
 training/data/raw_stats.json
+training/data/dataset.json
+STAND.md

@@ -7,7 +7,7 @@
 **Explainable smart home battery control for Home Assistant**
 
 [![HACS Custom](https://img.shields.io/badge/HACS-Custom-1565C0.svg?style=for-the-badge)](https://github.com/hacs/integration)
-[![Version](https://img.shields.io/badge/version-3.5.13-00B4B0.svg?style=for-the-badge)](#)
+[![Version](https://img.shields.io/badge/version-3.5.16-00B4B0.svg?style=for-the-badge)](#)
 [![License](https://img.shields.io/badge/license-MIT-1565C0.svg?style=for-the-badge)](#)
 [![Maintained](https://img.shields.io/badge/maintained-yes-22C55E.svg?style=for-the-badge)](#)
 
@@ -569,6 +569,49 @@ or correct operation of connected equipment.
 <div align="center">
 <sub>Built with a local pure-Python rolling-horizon planner — no cloud and no runtime dependencies.</sub>
 </div>
+
+## v3.5.16 — realized value holds across days
+
+- The battery stock is valued at a running weighted purchase price
+  (`voorraad_prijs`) instead of today's charge price or the price of the
+  moment, so the same kWh no longer leaves at a different price than it came in.
+- Accounting is saved every minute while charging or discharging and on
+  unload; a restart could previously lose up to five minutes.
+- "This week" is Monday up to now, including today.
+- `training/data/dataset.json` is no longer part of the repository; build it
+  locally with `training/fetch_dataset.cjs` and `training/dataset.py`
+  (`HA_URL`, `HA_TOKEN` and optionally `WATTSON_EV_SENSOR`).
+
+## v3.5.15 — uncertainty only on forecasts
+
+- The planner discounts only what is forecast (house load, PV), not known
+  prices, so a later purchase at a known price no longer looks cheaper.
+- The value function is interpolated between SoC grid points instead of
+  rounded, which removed apparently profitable loss cycles.
+
+## v3.5.14 — unexecuted commands are detected without new telemetry
+
+- With write-on-change telemetry the last value counts while the device is
+  alive: a command that never arrives now escalates and notifies.
+- No verification at the SoC edge, where the BMS legitimately stops the flow.
+
+## v3.5.13 — main fuse limit
+
+- Charging keeps the battery phase below the main fuse; realized accounting is
+  written regularly again; the real-time export price equals the plan's.
+
+## v3.5.9 – v3.5.12 — model corrections
+
+- Discharge fades out at the SoC floor; BMS top-up at the floor is not treated
+  as a runaway.
+- PV fallback without a measurement, daylight window from sunrise and sunset,
+  the plan follows the device's discharge limit, efficiency recalibrated to
+  0.935 per direction.
+
+## v3.5.7 – v3.5.8 — measured battery power and PV nowcast
+
+- Battery power in the house load follows the measurement, not an old command.
+- The PV output measured now corrects today's forecast (nowcast).
 
 ## v3.5.6 — v3 card: agressiviteit `zelfvoorzienend`
 
