@@ -126,7 +126,10 @@ class FollowLoop:
             return None
         vals = [v for _, v in self._hist]
         if doel > self.setpoint_w and min(vals) <= self.setpoint_w + self.deadband_w:
-            return None   # niet alle samples tonen tekort: geen bewijs
+            if min_w > self.setpoint_w + self.deadband_w:
+                doel = min(min_w, max(cap_w, self.floor_w))
+            else:
+                return None   # niet alle samples tonen tekort: geen bewijs
         if doel < self.setpoint_w and max(vals) >= self.setpoint_w - self.deadband_w:
             return None   # niet alle samples tonen overschot: geen bewijs
         return doel

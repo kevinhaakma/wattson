@@ -1409,6 +1409,252 @@ def test_exportprijs_realtime():
     }
 
 
+def test_w1_options_flow_zendure_socset():
+    """W1: CONF_ENT_ZD_SOCSET moet in _adapter_schema(Zendure) zitten zodat
+    het opslaan van Opties een geconfigureerde socSet niet wist naar ''."""
+    if not hasattr(_ce, "ConfigFlow"):
+        _ce.ConfigFlow = type("ConfigFlow", (), {"__init_subclass__": classmethod(lambda cls, **kw: None)})
+    if not hasattr(_ce, "OptionsFlow"):
+        class _OF:
+            def async_show_form(self, **kw):
+                return {"type": "form", **kw}
+            def async_create_entry(self, **kw):
+                return {"type": "create_entry", **kw}
+        _ce.OptionsFlow = _OF
+    if "homeassistant.helpers.selector" not in sys.modules:
+        _sel = _module("homeassistant.helpers.selector")
+        for cls_name in (
+            "SelectSelector", "SelectSelectorConfig", "SelectOptionDict",
+            "EntitySelector", "EntitySelectorConfig",
+            "DeviceSelector", "DeviceSelectorConfig",
+            "NumberSelector", "NumberSelectorConfig", "NumberSelectorMode",
+        ):
+            setattr(_sel, cls_name, type(cls_name, (), {
+                "__init__": lambda self, *a, **k: None,
+                "__call__": lambda self, v: v,
+                "DROPDOWN": "dropdown", "BOX": "box",
+            }))
+        sys.modules["homeassistant.helpers"].selector = _sel
+    CF = importlib.import_module("wattson_ems.config_flow")
+    opts = {
+        K.CONF_ADAPTER: K.ADAPTER_ZENDURE,
+        K.CONF_ENT_P1: "sensor.p1",
+        K.CONF_ENT_PRICE: "sensor.prijs",
+        K.CONF_ENT_SOC: "sensor.soc",
+        K.CONF_ENT_ZD_OPERATION: "select.zd_op",
+        K.CONF_ENT_ZD_MANUAL: "number.zd_man",
+        K.CONF_ENT_ZD_SOCSET: "number.solarflow_2400_ac_soc_set",
+        K.CONF_CAPACITY: 5.76,
+        K.CONF_P_CHARGE: 2000.0,
+        K.CONF_P_DISCHARGE: 2000.0,
+        K.CONF_MIN_SOC_PCT: 10.0,
+        K.CONF_MAX_SOC_PCT: 90.0,
+    }
+    schema = CF._adapter_schema(opts)
+    schema_keys = {getattr(k, "schema", k) for k in schema.schema.keys()}
+    flow = CF.WattsonOptionsFlow()
+    flow.config_entry = types.SimpleNamespace(options=dict(opts))
+    form = run(flow.async_step_init(None))
+    full_keys = {getattr(k, "schema", k) for k in form["data_schema"].schema.keys()}
+    # HA frontend stuurt alleen velden terug die daadwerkelijk in data_schema stonden
+    submitted = {k: v for k, v in opts.items() if k in full_keys}
+    saved = run(flow.async_step_init(submitted))
+    return {
+        "W1: ent_zd_socset staat in het Zendure-formulierschema": K.CONF_ENT_ZD_SOCSET in schema_keys,
+        "W1: options-flow behoudt ent_zd_socset bij opslaan": (
+            saved.get("type") == "create_entry"
+            and saved["data"].get(K.CONF_ENT_ZD_SOCSET) == "number.solarflow_2400_ac_soc_set"
+        ),
+    }
+
+
+def test_w2_charge_controller_geen_ratchet_en_zekering_herstel():
+    """W2: ChargeController mag _plan_setpoint_w niet omhoog vastklikken na een
+    korte PV-piek en moet na een tijdelijke hoofdzekering-cap terugkeren naar
+    het geplande laadvermogen."""
+    c = make_coordinator(caps=CAPS_FIXED)
+    c.control_enabled = True
+    c.ent_bat_chg = "sensor.bat_chg"
+    c.ent_bat_dis = "sensor.bat_dis"
+    basis(c, soc_pct=30.0, p1_w=200.0)
+    set_prices(c, 0.15, [0.35] * 5)
+    set_state(c, "sensor.bat_chg", 1000.0)
+    set_state(c, "sensor.bat_dis", 0.0)
+    # Forceer een planbeslissing van exact 1000 W laden
+    c.set_decision(CTRL.Decision(CTRL.AdviceMode.CHARGE, 1000.0, "plan 1000 W"))
+    ctx = run(c._build_plan_context())
+    run(c._apply_decision(ctx, None))
+    floor_init = c.charge_ctl.plan_floor_w()
+
+    # Zonpiek: P1 = -800 W bij 1000 W laden -> ChargeController verhoogt naar ~1800 W
+    CLOCK.t += K.DIS_LOOP_LATENCY_S + 2.0
+    for _ in range(K.DIS_LOOP_MIN_SAMPLES + 1):
+        CLOCK.t += K.DIS_LOOP_WINDOW_S / K.DIS_LOOP_MIN_SAMPLES + 1.0
+        set_state(c, c.ent_p1, -800.0)
+        set_state(c, "sensor.bat_chg", 1000.0)
+        c.charge_ctl.on_p1(None)
+        run(drain(c.hass))
+    piek_sp = c._last_charge_w
+    floor_na_piek = c.charge_ctl.plan_floor_w()
+
+    # Wolk trekt voorbij: P1 = +1000 W bij 1800 W laden -> zakt terug naar planvloer 1000 W
+    CLOCK.t += K.DIS_LOOP_LATENCY_S + 2.0
+    for _ in range(K.DIS_LOOP_MIN_SAMPLES + 1):
+        CLOCK.t += K.DIS_LOOP_WINDOW_S / K.DIS_LOOP_MIN_SAMPLES + 1.0
+        set_state(c, c.ent_p1, 1000.0)
+        set_state(c, "sensor.bat_chg", piek_sp)
+        c.charge_ctl.on_p1(None)
+        run(drain(c.hass))
+    terug_sp = c._last_charge_w
+
+    # Deel 2: herstel na tijdelijke hoofdzekering-cap (plan = 2000 W, L1 tijdelijk zwaar)
+    g = _grid_coordinator()
+    g.caps = CAPS_FIXED
+    g.adapter_impl.caps = CAPS_FIXED
+    g.control_enabled = True
+    basis(g, soc_pct=25.0, p1_w=300.0)
+    set_prices(g, 0.10, [0.35] * 5)
+    set_state(g, "sensor.bat_chg", 0.0)
+    set_state(g, "sensor.bat_dis", 0.0)
+    _fasen(g, 4500.0, 500.0, 500.0)  # maar 675 W ruimte op L1 (5175 - 4500)
+    g.set_decision(CTRL.Decision(CTRL.AdviceMode.CHARGE, 2000.0, "plan 2000 W"))
+    g_ctx = run(g._build_plan_context())
+    run(g._apply_decision(g_ctx, None))
+    gecapt_sp = g.adapter_impl.calls[-1][1]
+    # Simuleer dat de zekeringcap ook via ChargeController._apply is geregistreerd
+    g._last_charge_w = float(gecapt_sp)
+    g.charge_ctl.note_applied("laden", float(gecapt_sp))
+    plan_doel_behouden = g.charge_ctl.plan_floor_w()
+    # Auto/WP op L1 stopt -> ruimte weer vrij -> on_p1 herstelt naar 2000 W
+    CLOCK.t += K.DIS_LOOP_LATENCY_S + 2.0
+    _fasen(g, 1200.0, 500.0, 500.0)
+    for _ in range(K.DIS_LOOP_MIN_SAMPLES + 1):
+        CLOCK.t += K.DIS_LOOP_WINDOW_S / K.DIS_LOOP_MIN_SAMPLES + 1.0
+        set_state(g, "sensor.bat_chg", gecapt_sp, {"unit_of_measurement": "W"})
+        set_state(g, g.ent_p1, 1200.0)
+        g.charge_ctl.on_p1(None)
+        run(drain(g.hass))
+    hersteld_sp = g.adapter_impl.calls[-1][1]
+
+    return {
+        "W2: initiële plan_floor_w volgt plan (1000 W)": abs(floor_init - 1000.0) < 1e-6,
+        "W2: zonpiek verhoogt setpoint boven plan": piek_sp > 1600.0,
+        "W2: plan_floor_w klikt niet vast op zonpiek": abs(floor_na_piek - 1000.0) < 1e-6,
+        "W2: na wolk zakt setpoint terug naar planvloer (1000 W)": abs(terug_sp - 1000.0) < 100.0,
+        "W2: zekeringcap verlaagt actief setpoint maar bewaart plandoel 2000 W": (
+            gecapt_sp < 800.0 and abs(plan_doel_behouden - 2000.0) < 1e-6
+        ),
+        "W2: zodra L1 vrijkomt herstelt laden naar 2000 W": abs(hersteld_sp - 2000.0) < 1e-6,
+    }
+
+
+def test_w3_post2027_realized_en_middernacht_exportprijs():
+    """W3: na 2027-01-01 rekent _realized_tick zon-geladen en net-geëxporteerde
+    energie tegen exportprijs af, gebruikt _build_plan_context per stap de
+    juiste datum over de jaarwisseling, en toont decision_from_plan price_exp."""
+    SC = importlib.import_module("wattson_ems.scenario")
+    PS = importlib.import_module("wattson_ems.planning_service")
+    oud_now, oud_utc = _dt.now, _dt.utcnow
+    try:
+        # 1) _realized_tick op 2027-01-15: prijs = 0.30, excl_tax/export = 0.08
+        t_2027 = datetime(2027, 1, 15, 12, 0, tzinfo=timezone.utc)
+        _dt.utcnow = lambda: t_2027
+        _dt.now = lambda: t_2027
+        c = make_coordinator()
+        c.ent_bat_chg = "sensor.bat_chg"
+        c.ent_bat_dis = "sensor.bat_dis"
+        fc = [{"start_date": (t_2027 + timedelta(minutes=15 * q)).isoformat(),
+               "price_tax_included": {"amount": 0.30e7},
+               "price_tax_excluded": {"amount": 0.08e7}} for q in range(-1, 4)]
+        set_state(c, c.ent_price, 0.30, {"forecast": fc})
+        set_state(c, c.ent_soc, 50.0)
+        # 60 minuten 1500 W laden bij P1 = +500 W -> 1000 W uit zonoverschot (0.08) + 500 W netimport (0.30)
+        set_state(c, c.ent_p1, 500.0)
+        set_state(c, "sensor.bat_chg", 1500.0)
+        set_state(c, "sensor.bat_dis", 0.0)
+        for _ in range(60):
+            run(c._realized_tick(None))
+        dag_chg = c.realized["kosten"]  # 1.0*0.08 + 0.5*0.30 = 0.23
+
+        # Nu 60 minuten 1500 W ontladen bij P1 = -500 W -> 1000 W huisdekking (0.30) + 500 W export (0.08)
+        set_state(c, c.ent_p1, -500.0)
+        set_state(c, "sensor.bat_chg", 0.0)
+        set_state(c, "sensor.bat_dis", 1500.0)
+        for _ in range(60):
+            run(c._realized_tick(None))
+        dag_dis = -c.realized["opbrengst"]  # -(1.0*0.30 + 0.5*0.08) = -0.34
+
+        # 2) Jaarwisseling 2026-12-31 22:00 UTC -> 2027-01-01 01:00 UTC
+        t_nye = datetime(2026, 12, 31, 22, 10, tzinfo=timezone.utc)
+        _dt.utcnow = lambda: t_nye
+        _dt.now = lambda: t_nye
+        c2 = make_coordinator()
+        fc_nye = [
+            {"start_date": (datetime(2026, 12, 31, 22, 0, tzinfo=timezone.utc) + timedelta(hours=h)).isoformat(),
+             "price_tax_included": {"amount": 0.30e7},
+             "price_tax_excluded": {"amount": 0.09e7}}
+            for h in range(4)
+        ]
+        set_state(c2, c2.ent_price, 0.30, {"forecast": fc_nye})
+        basis(c2, soc_pct=50.0, p1_w=300.0)
+        ctx = run(c2._build_plan_context())
+        # Stap 0 en 1 liggen op 2026-12-31 (saldering -> exp ~ 0.30), stap 2+ op 2027-01-01 (exp = 0.09)
+        exp_2026 = ctx.steps[0].price_exp
+        exp_2027 = ctx.steps[-1].price_exp
+
+        # 3) decision_from_plan toont daadwerkelijke step.price_exp in reden
+        st_sell = P.Step(0.45, 0.11, 200.0, 0.0, sell_ok=True)
+        dec_sell = PS.decision_from_plan(-1500.0, st_sell, 0.132, 0.25, [])
+    finally:
+        _dt.now, _dt.utcnow = oud_now, oud_utc
+
+    return {
+        "W3: _realized_tick splitst PV-laden (0.08) en net-laden (0.30)": abs(dag_chg - 0.23) < 1e-6,
+        "W3: _realized_tick splitst huis-ontladen (0.30) en net-export (0.08)": abs(dag_dis - (-0.34)) < 1e-6,
+        "W3: plancontext over oud & nieuw houdt 2026 op saldering": abs(exp_2026 - 0.30) < 1e-6,
+        "W3: plancontext over oud & nieuw zet 2027-stappen op post-saldering (0.09)": abs(exp_2027 - 0.09) < 1e-6,
+        "W3: verkoopreden toont werkelijke price_exp (0.110)": "0.110" in dec_sell.reason,
+    }
+
+
+def test_w5_cal_window_en_safety_label():
+    """W5: battery_flow_w laat laden boven 90% toe tijdens kalibratievenster;
+    safety.command_guard logt 'laden' i.p.v. 'BatteryAction.CHARGE'."""
+    c = make_coordinator(caps=CAPS_FIXED)
+    c.ent_cal = "switch.cal"
+    c._max_soc_pct = 90.0
+    c._last_action = C.BatteryAction.CHARGE
+    c._last_charge_w = 1500.0
+    set_state(c, c.ent_soc, 92.0)
+    c.cal_window = False
+    chg_normaal, _ = c.battery_flow_w()
+    c.cal_window = True
+    chg_cal, _ = c.battery_flow_w()
+
+    # Logbook-label check in safety.command_guard
+    logged = []
+    c.hass.bus.async_fire = lambda ev, data=None: logged.append((ev, data))
+    c.control_enabled = True
+    c.ent_bat_chg = "sensor.bat_chg"
+    c.ent_bat_dis = "sensor.bat_dis"
+    set_state(c, c.ent_soc, 50.0)
+    set_state(c, "sensor.bat_chg", 0.0)
+    set_state(c, "sensor.bat_dis", 0.0)
+    c._last_action = C.BatteryAction.CHARGE
+    c._last_charge_w = 1500.0
+    c._last_command_at = _dt.utcnow() - timedelta(seconds=K.CMD_ACK_S + 5.0)
+    run(c.safety.command_guard())
+    msgs = [d.get("message", "") for ev, d in logged if ev == "logbook_entry" and d]
+
+    return {
+        "W5: buiten kalibratievenster stopt geschatte laadstroom boven 90% SoC": chg_normaal == 0.0,
+        "W5: tijdens kalibratievenster blijft laadstroom zichtbaar boven 90% SoC": chg_cal == 1500.0,
+        "W5: safety logbook schrijft leesbare Nederlandse actie ('laden')": (
+            bool(msgs) and "laden 1500 W" in msgs[0] and "BatteryAction" not in msgs[0]
+        ),
+    }
+
+
 def main():
     suites = [
         test_plan_basis, test_geen_data, test_verkopen_switch,
@@ -1426,6 +1672,10 @@ def main():
         test_pv_terugval_zonder_meting, test_ontlaadgrens_apparaat,
         test_netbegrenzing, test_realized_opslag, test_opstart_niet_leren,
         test_exportprijs_realtime,
+        test_w1_options_flow_zendure_socset,
+        test_w2_charge_controller_geen_ratchet_en_zekering_herstel,
+        test_w3_post2027_realized_en_middernacht_exportprijs,
+        test_w5_cal_window_en_safety_label,
     ]
     failed = []
     total = 0

@@ -310,6 +310,7 @@ class WattsonCoordinator:
         self._had_success = False
         self._retry_cancel = None
         self._last_action: BatteryAction | None = None
+        self._plan_setpoint_w = 0.0    # door het DP-plan gevraagd laadvermogen
         self._last_charge_w = 0.0      # laatst werkelijk toegepast laadvermogen
         self._last_discharge_w = 0.0   # laatst werkelijk toegepast ontlaadvermogen
         self._last_command_at = None   # tijdstip laatste fysieke commando (stale-guard)
@@ -729,7 +730,10 @@ class WattsonCoordinator:
         # importruimte op, dan schuift de wedge richting post-saldering
         await self.netting.refresh()
         self.scenario.netting_headroom_kwh = self.netting.headroom_kwh
-        wedge = self.scenario.wedge(today)
+        excl_map = self.t.price_excl_tax_map()
+        excl0 = excl_map.get(hours[0]) if hours else None
+        post_ov = max(prices[0][1] - excl0, 0.0) if excl0 is not None else None
+        wedge = self.scenario.wedge(today, post_ov)
         ev_now = self.ev.charging()
         # v1.9: de harde EV-blokkade in de planner (hour_result: p=0) geldt
         # alleen nog als de wallbox-telemetrie NIET vers is — dan kan load_w
@@ -740,7 +744,6 @@ class WattsonCoordinator:
         wb_fresh_w = self.ev.max_w(180)
         ev_blind = ev_now and wb_fresh_w <= EV_THRESHOLD_KW * 1000.0
 
-        excl_map = self.t.price_excl_tax_map()
         steps = []
         p1_now = None
         b_chg_now = 0.0
@@ -829,9 +832,10 @@ class WattsonCoordinator:
                             and self.t.fresh_power_w(self.ent_p1, 180)
                             is not None):
                         self._note_load_sample(dt_util.utcnow(), load)
+            step_day = dt_util.as_local(dt).date()
             steps.append(P.Step(
                 price_imp=price,
-                price_exp=self.scenario.export_price(price, today, excl_map.get(dt)),
+                price_exp=self.scenario.export_price(price, step_day, excl_map.get(dt)),
                 load_w=load,
                 pv_w=pv.get(dt, 0.0),
                 ev_charging=ev_blind if k == 0 else False,
@@ -1130,8 +1134,11 @@ class WattsonCoordinator:
                 self.last_applied = "geblokkeerd: accu-AI (HEMS) staat nog aan"
                 return
         self.ev.house_share_active = False
+        self._plan_setpoint_w = (abs(self.setpoint_w)
+                                 if self.mode is AdviceMode.CHARGE else 0.0)
         if self.mode is AdviceMode.CHARGE:
             self.assist_active = None
+            plan_w = self._plan_setpoint_w
             # is er nú meer PV-overschot dan het geplande laadvermogen, gebruik
             # dan native surplus-matching: die pakt het hele overschot i.p.v.
             # een vast setpoint dat de rest laat wegexporteren. Demotie terug
@@ -1140,20 +1147,20 @@ class WattsonCoordinator:
             first_step = context.steps[0]
             surplus_w = max(first_step.pv_w - first_step.load_w, 0.0)
             blijf_overschot = (self._last_action == "laden_overschot"
-                               and self.track.surplus_carried(abs(self.setpoint_w)))
+                               and self.track.surplus_carried(plan_w))
             if self.caps.surplus_mode and (
-                    surplus_w >= abs(self.setpoint_w) or blijf_overschot):
+                    surplus_w >= plan_w or blijf_overschot):
                 await self.set_battery(
-                    BatteryAction.SURPLUS_CHARGE, abs(self.setpoint_w))
+                    BatteryAction.SURPLUS_CHARGE, plan_w)
             elif (not self.caps.p1_matching and self._last_action == "laden"
-                    and self._last_charge_w >= abs(self.setpoint_w)):
+                    and self._last_charge_w >= plan_w):
                 # al aan het laden op een vaste adapter: de laadregelaar volgt
                 # het overschot boven het plan; niet elke tick terugzetten
                 # (ongewijzigde waarde = geen write)
                 await self.set_battery(BatteryAction.CHARGE, self._last_charge_w)
             else:
                 await self.set_battery(
-                    BatteryAction.CHARGE, abs(self.setpoint_w))
+                    BatteryAction.CHARGE, plan_w)
         elif self.mode is AdviceMode.SELL and not context.ev_now:
             self.assist_active = None
             await self.set_battery(BatteryAction.SELL, abs(self.setpoint_w))
@@ -1314,7 +1321,7 @@ class WattsonCoordinator:
         if soc is not None:
             if soc <= self._min_soc_pct + SOC_EDGE_PCT:
                 cmd_dis = 0.0
-            if soc >= self._max_soc_pct - SOC_EDGE_PCT:
+            if soc >= self._effective_max_soc_pct() - SOC_EDGE_PCT:
                 cmd_chg = 0.0
         settled = (self._last_command_at is None
                    or (dt_util.utcnow() - self._last_command_at).total_seconds()
@@ -1374,7 +1381,8 @@ class WattsonCoordinator:
         kosten. Dagwissel schuift het totaal in de historie (14 dagen).
         """
         r = self.realized
-        today = dt_util.now().date().isoformat()
+        now_loc = dt_util.now()
+        today = now_loc.date().isoformat()
         if r["datum"] != today:
             if r["datum"] is not None and (r["laad_kwh"] + r["ontlaad_kwh"]) > 0.01:
                 voorraad = self.realized_stock_eur()
@@ -1396,20 +1404,36 @@ class WattsonCoordinator:
         prijs = self.t.current_price()
         chg = dis = 0.0
         if prijs is not None:
+            exp_prijs = self.scenario.export_price(
+                prijs, now_loc.date(), self.t.current_price_excl_tax())
             ent_chg, ent_dis = self.bat_flow_entities()
             chg = self.t.fresh_power_w(ent_chg) or 0.0
             dis = self.t.fresh_power_w(ent_dis) or 0.0
+            p1 = self.t.fresh_power_w(self.ent_p1) if self.ent_p1 else None
+            p1_zonder = (p1 - chg + dis) if p1 is not None else None
             if chg > 0.0:
                 kwh = chg / 60000.0
                 # voorraadprijs: gewogen gemiddelde van wat er al in zat en wat erbij komt
                 stock = max(self._soc_kwh_now() or 0.0, 0.0)
-                r["voorraad_prijs"] = (self._stock_price() * stock + prijs * kwh) / (stock + kwh)
+                if p1_zonder is not None and exp_prijs != prijs:
+                    # zonder saldering kost laden uit eigen overschot de gemiste
+                    # exportprijs, de rest de importprijs
+                    uit_pv_w = min(chg, max(-p1_zonder, 0.0))
+                    kost = (uit_pv_w * exp_prijs + (chg - uit_pv_w) * prijs) / 60000.0
+                else:
+                    kost = kwh * prijs
+                r["voorraad_prijs"] = (self._stock_price() * stock + kost) / (stock + kwh)
                 r["laad_kwh"] += kwh
-                r["kosten"] += kwh * prijs
+                r["kosten"] += kost
             if dis > 0.0:
                 kwh = dis / 60000.0
                 r["ontlaad_kwh"] += kwh
-                r["opbrengst"] += kwh * prijs
+                if p1_zonder is not None and exp_prijs != prijs:
+                    naar_huis_w = min(dis, max(p1_zonder, 0.0))
+                    r["opbrengst"] += (naar_huis_w * prijs
+                                       + (dis - naar_huis_w) * exp_prijs) / 60000.0
+                else:
+                    r["opbrengst"] += kwh * prijs
         # Niet elke minuut async_delay_save(.., 300): elke aanroep zet de
         # timer opnieuw, dus hij liep nooit af en de boekhouding werd alleen
         # bij afsluiten weggeschreven (wattson_ems.realized stond van 08-11

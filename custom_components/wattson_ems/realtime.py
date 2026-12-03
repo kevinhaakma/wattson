@@ -582,10 +582,20 @@ class ChargeController:
                 and not c.safety.tripped and c._last_action in ("laden", "laden_overschot"))
 
     def plan_floor_w(self) -> float:
-        """Geplande netlading als ondergrens; bij bijspringen 0."""
+        """Geplande netlading als ondergrens; bij bijspringen 0.
+
+        Leest het oorspronkelijke DP-doel (_plan_setpoint_w) i.p.v. het door
+        deze regelaar zelf gemoduleerde c.setpoint_w: anders tilt één kort
+        zonpiekje de ondergrens blijvend omhoog (ratchet) en wist een tijdelijke
+        fasebegrenzing het plandoel.
+        """
         c = self.c
-        if c.mode is AdviceMode.CHARGE and c.setpoint_w > 0:
-            return float(c.setpoint_w)
+        if c.mode is AdviceMode.CHARGE:
+            plan_w = getattr(c, "_plan_setpoint_w", None)
+            if plan_w is not None and plan_w > 0:
+                return float(plan_w)
+            if c.setpoint_w > 0:
+                return float(c.setpoint_w)
         return 0.0
 
     def note_applied(self, action: str, applied: float) -> None:
@@ -669,14 +679,16 @@ class ChargeController:
         # netbegrenzing: springt de last op de accufase (auto, warmtepomp)
         # tijdens laden, dan direct terug — de lus zelf ziet alleen de
         # totale P1 en zou het laadvermogen laten staan
+        max_chg = c.grid_capped_charge_w(c.params.p_charge_max_w)
         if c._last_action == BatteryAction.CHARGE and c._last_charge_w > 0:
-            cap = c.grid_capped_charge_w(c._last_charge_w)
-            if cap < c._last_charge_w - DIS_LOOP_DEADBAND_W:
+            if max_chg < c._last_charge_w - DIS_LOOP_DEADBAND_W:
                 self._pending = True
-                c.hass.async_create_task(self._apply(cap))
+                c.hass.async_create_task(self._apply(max_chg))
                 return
         self.loop.observe(time.monotonic(), p1)
-        doel = self.loop.decide(c.params.p_charge_max_w, self.plan_floor_w())
+        if max_chg < c.caps.min_setpoint_w:
+            return
+        doel = self.loop.decide(max_chg, min(self.plan_floor_w(), max_chg))
         if doel is None:
             return
         if doel > c._last_charge_w and not self._device_following():

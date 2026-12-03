@@ -163,7 +163,7 @@ def decision_from_plan(
             return Decision(
                 AdviceMode.SELL,
                 setpoint_w,
-                f"exportprijs €{first_step.price_imp - wedge:.3f} "
+                f"exportprijs €{first_step.price_exp:.3f} "
                 f"> waarde van bewaren (λ €{lambda_now:.3f}/kWh)",
             )
         return Decision(

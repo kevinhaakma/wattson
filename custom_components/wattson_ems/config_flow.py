@@ -144,6 +144,7 @@ def _adapter_schema(options: dict) -> vol.Schema:
             _field(options, CONF_ENT_ZD_OUTLIM, "number"),
             _field(options, CONF_ENT_ZD_ACMODE, "select", required=False),
             _field(options, CONF_ENT_ZD_HEMS, "binary_sensor", required=False),
+            _field(options, CONF_ENT_ZD_SOCSET, "number", required=False),
             _field(options, CONF_ENT_ZD_CHG, "sensor", required=False),
             _field(options, CONF_ENT_ZD_DIS, "sensor", required=False),
         ]
